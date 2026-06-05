@@ -1,0 +1,76 @@
+# ════════════════════════════════════════════════════════════════
+# 前端自动部署（构建 + rsync 模式）
+# 触发：push 到 main 且前端源码有变更，或手动触发
+#
+# 部署策略：
+#   1. npm ci 安装依赖
+#   2. npm run build 生成 dist/（tsc + Vite 打包）
+#   3. rsync --delete 将 dist/ 同步到服务器静态目录
+#
+# 必需 GitHub Secrets（Settings → Secrets and variables → Actions）：
+#   SSH_HOST       服务器 IP 或域名
+#   SSH_USER       登录用户名，例：root
+#   SSH_PASSWORD   SSH 登录密码
+#   SSH_PORT       SSH 端口（可选，默认 22）
+#
+# 部署目标目录：/www/wwwroot/PDF3DREADER/
+# 服务器 Nginx 直接托管 dist/ 产物，无需 Node.js 进程
+# ════════════════════════════════════════════════════════════════
+
+name: Deploy Frontend
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package*.json'
+      - 'vite.config.ts'
+      - 'tsconfig*.json'
+      - 'tailwind.config.js'
+      - 'postcss.config.js'
+      - '.github/workflows/deploy-frontend.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-frontend
+  cancel-in-progress: false
+
+env:
+  DEPLOY_PATH: /www/wwwroot/PDF3DREADER
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 构建
+        run: npm run build
+
+      - name: 安装 sshpass
+        run: sudo apt-get install -y sshpass
+
+      - name: rsync 同步 dist/ 到服务器
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          sshpass -e rsync -avz --delete \
+            -e "ssh -p ${{ secrets.SSH_PORT || 22 }} -o StrictHostKeyChecking=accept-new" \
+            dist/ \
+            ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:${{ env.DEPLOY_PATH }}/
+
+      - name: 完成
+        run: echo "✅ 部署完成：dist/ 已同步至服务器 ${{ env.DEPLOY_PATH }}"

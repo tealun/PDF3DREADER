@@ -289,7 +289,7 @@ Three.js 占大部分体积。建议：
 | CSS 架构 | ✅ Tailwind + 自定义工具类（glass-panel/custom-scrollbar），无内联样式滥用 |
 | 响应式设计 | ✅ 多处断点适配，移动端手势已预留（touchAction: none） |
 | 构建配置 | ✅ Vite 路径别名、optimizeDeps、代码压缩均配置正确 |
-| 文档系统 | ✅ 参照 Moread 规范建立完整文档体系 |
+| 文档系统 | ✅ 参照 PDF3DREADER 规范建立完整文档体系 |
 | 模拟数据 | ✅ generateMockPages 使用 SVG Blob，零外部依赖 |
 
 ---

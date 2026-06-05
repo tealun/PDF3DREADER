@@ -17,6 +17,9 @@ dist-ssr/
 .vscode/*
 !.vscode/extensions.json
 .idea/
+.claude/
+.github/claude/
+.kimi/
 *.suo
 *.ntvs*
 *.njsproj
@@ -41,3 +44,9 @@ coverage/
 .cache/
 .temp/
 *.tsbuildinfo
+
+# User-uploaded assets — commit .gitkeep only, not actual files
+public/assets/pdf/
+public/assets/images/
+!public/assets/pdf/.gitkeep
+!public/assets/images/.gitkeep
