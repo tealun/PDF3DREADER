@@ -1,375 +1,662 @@
 import * as THREE from 'three'
 import gsap from 'gsap'
-import type { PageData, Page3DConfig, ViewMode } from '@/types'
+import type { PageData, Page3DConfig } from '@/types'
 
 /**
- * 3D 翻页引擎核心类
- * 基于 Three.js 实现物理翻页效果
+ * 3D 翻页引擎 v2
+ *
+ * 布局：
+ *   左页 x ∈ [-W, 0]，右页 x ∈ [0, W]，书脊在 x=0
+ *
+ * 翻页动画：
+ *   翻页对象以书脊为轴旋转，同时对顶点施加弓形 z 位移（卷曲效果）
+ *   支持鼠标/触摸拖拽翻页和程序触发翻页
  */
 export class FlipBookEngine {
-  // Three.js 核心对象
   public scene: THREE.Scene
   public camera: THREE.PerspectiveCamera
   public renderer: THREE.WebGLRenderer
-  
-  // 页面管理
-  private pages: THREE.Mesh[] = []
-  private pageTextures: THREE.Texture[] = []
-  private pageMaterials: THREE.Material[] = []
-  private currentSpread: number = 0
-  
-  // 动画系统（预留）
-  // private animationMixer: THREE.AnimationMixer | null = null
-  // private gsapTimeline: gsap.core.Timeline | null = null
-  
-  // 物理参数
-  private config: Page3DConfig = {
-    pageWidth: 400,
-    pageHeight: 600,
-    pageThickness: 2,
-    curlSegments: 30,
-    shadowIntensity: 0.3,
-    flipDuration: 0.6,
-    pageRigid: 0.5,
-  }
+
+  private container: HTMLElement
+  private animFrameId = 0
+  private isVisible = true
+
+  // 书本尺寸配置
+  private PAGE_W = 400
+  private PAGE_H = 600
+  private CURL_SEGS = 25
+  private FLIP_DUR = 0.6
+  private MAX_BOW = 55
+
+  // 静态展示页（始终显示当前跨页）
+  private leftPageMesh!: THREE.Mesh
+  private rightPageMesh!: THREE.Mesh
+
+  // 翻页对象（仅动画期间存在）
+  private flipGroup: THREE.Group | null = null
+  private flipGeo: THREE.PlaneGeometry | null = null
+  private flipOrigX: Float32Array | null = null
+  // flipDirection 由 drag.direction 跟踪，此处无需单独字段
+
+  // 数据
+  private pageData: PageData[] = []
+  private texCache = new Map<number, THREE.Texture>()
+  private blankTex!: THREE.Texture
 
   // 状态
-  private isAnimating: boolean = false
-  private viewMode: ViewMode = 'double'
-  private container: HTMLElement | null = null
-  private isVisible: boolean = true
+  private currentSpread = 0
+  private isAnimating = false
 
-  constructor(container: HTMLElement, config?: Partial<Page3DConfig>) {
+  // 拖拽状态
+  private drag = {
+    active: false,
+    startX: 0,
+    progress: 0,
+    direction: 'forward' as 'forward' | 'backward',
+  }
+
+  // 翻页完成回调（用于同步 store）
+  private onFlipComplete?: (page: number) => void
+
+  constructor(
+    container: HTMLElement,
+    config?: Partial<Page3DConfig>,
+    onFlipComplete?: (page: number) => void
+  ) {
     this.container = container
-    if (config) {
-      this.config = { ...this.config, ...config }
-    }
+    this.onFlipComplete = onFlipComplete
 
-    // 初始化场景
+    if (config?.pageWidth) this.PAGE_W = config.pageWidth
+    if (config?.pageHeight) this.PAGE_H = config.pageHeight
+    if (config?.curlSegments) this.CURL_SEGS = config.curlSegments
+    if (config?.flipDuration) this.FLIP_DUR = config.flipDuration
+
+    // 初始化 Three.js
     this.scene = new THREE.Scene()
-    this.scene.background = new THREE.Color(0x0f172a)
+    this.scene.background = new THREE.Color(0x0d1524)
 
-    // 初始化相机
     const aspect = container.clientWidth / container.clientHeight
-    this.camera = new THREE.PerspectiveCamera(45, aspect, 1, 2000)
-    this.camera.position.set(0, 0, 1200)
+    this.camera = new THREE.PerspectiveCamera(45, aspect, 1, 5000)
 
-    // 初始化渲染器
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: true,
-    })
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
     this.renderer.setSize(container.clientWidth, container.clientHeight)
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
     container.appendChild(this.renderer.domElement)
 
-    // 设置光照
-    this.setupLighting()
-
-    // 设置环境
-    this.setupEnvironment()
-
-    // 开始渲染循环
+    this.blankTex = this.makeBlankTex()
+    this.buildScene()
+    this.setupInteraction()
+    this.fitCamera()
     this.animate()
 
-    // 监听窗口大小变化
     window.addEventListener('resize', this.handleResize)
-    // 监听页面可见性变化
-    document.addEventListener('visibilitychange', this.handleVisibilityChange)
+    document.addEventListener('visibilitychange', this.handleVisibility)
   }
 
-  private setupLighting(): void {
-    // 环境光
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.6)
-    this.scene.add(ambientLight)
+  // ─── 场景搭建 ────────────────────────────────────────────────────────────────
 
-    // 主光源
-    const mainLight = new THREE.DirectionalLight(0xffffff, 0.8)
-    mainLight.position.set(500, 500, 500)
-    mainLight.castShadow = true
-    mainLight.shadow.mapSize.width = 2048
-    mainLight.shadow.mapSize.height = 2048
-    this.scene.add(mainLight)
-
-    // 补光
-    const fillLight = new THREE.DirectionalLight(0x3b82f6, 0.2)
-    fillLight.position.set(-500, 200, 300)
-    this.scene.add(fillLight)
+  private buildScene() {
+    this.setupLighting()
+    this.setupEnvironment()
+    this.setupStaticPages()
   }
 
-  private setupEnvironment(): void {
-    // 添加一个地面阴影接收面
-    const planeGeometry = new THREE.PlaneGeometry(2000, 2000)
-    const planeMaterial = new THREE.ShadowMaterial({
-      opacity: this.config.shadowIntensity,
-    })
-    const plane = new THREE.Mesh(planeGeometry, planeMaterial)
-    plane.rotation.x = -Math.PI / 2
-    plane.position.y = -this.config.pageHeight / 2 - 10
-    plane.receiveShadow = true
-    this.scene.add(plane)
+  private setupLighting() {
+    this.scene.add(new THREE.AmbientLight(0xffffff, 0.55))
+
+    const sun = new THREE.DirectionalLight(0xfafafa, 0.9)
+    sun.position.set(300, 700, 700)
+    sun.castShadow = true
+    sun.shadow.mapSize.set(2048, 2048)
+    sun.shadow.camera.near = 10
+    sun.shadow.camera.far = 3000
+    sun.shadow.camera.left = sun.shadow.camera.bottom = -700
+    sun.shadow.camera.right = sun.shadow.camera.top = 700
+    this.scene.add(sun)
+
+    // 蓝色补光
+    const fill = new THREE.DirectionalLight(0x3b82f6, 0.25)
+    fill.position.set(-500, 200, 400)
+    this.scene.add(fill)
   }
+
+  private setupEnvironment() {
+    const { PAGE_W, PAGE_H } = this
+
+    // 桌面
+    const tableMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(PAGE_W * 8, PAGE_W * 6),
+      new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.95, metalness: 0.05 })
+    )
+    tableMesh.rotation.x = -Math.PI / 2
+    tableMesh.position.y = -PAGE_H / 2 - 4
+    tableMesh.receiveShadow = true
+    this.scene.add(tableMesh)
+
+    // 书脊
+    const spineMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(8, PAGE_H + 16, 12),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.95 })
+    )
+    spineMesh.position.set(0, 0, -6)
+    this.scene.add(spineMesh)
+
+    // 页面堆叠厚度（左右两侧视觉装饰）
+    const stackMat = new THREE.MeshStandardMaterial({ color: 0xe2d9cc, roughness: 1 })
+    const stackGeo = new THREE.BoxGeometry(18, PAGE_H + 4, 8)
+    const left = new THREE.Mesh(stackGeo, stackMat)
+    left.position.set(-PAGE_W - 9, 0, -4)
+    const right = new THREE.Mesh(stackGeo, stackMat)
+    right.position.set(PAGE_W + 9, 0, -4)
+    this.scene.add(left, right)
+  }
+
+  private setupStaticPages() {
+    const { PAGE_W, PAGE_H } = this
+    const mat = (tex: THREE.Texture) =>
+      new THREE.MeshStandardMaterial({ map: tex, roughness: 0.72, metalness: 0.05 })
+
+    // 左页：中心在 (-W/2, 0)，从 -W 到 0
+    this.leftPageMesh = new THREE.Mesh(new THREE.PlaneGeometry(PAGE_W, PAGE_H), mat(this.blankTex))
+    this.leftPageMesh.position.set(-PAGE_W / 2, 0, 0)
+    this.leftPageMesh.receiveShadow = true
+    this.leftPageMesh.castShadow = true
+
+    // 右页：中心在 (W/2, 0)，从 0 到 W
+    this.rightPageMesh = new THREE.Mesh(new THREE.PlaneGeometry(PAGE_W, PAGE_H), mat(this.blankTex))
+    this.rightPageMesh.position.set(PAGE_W / 2, 0, 0)
+    this.rightPageMesh.receiveShadow = true
+    this.rightPageMesh.castShadow = true
+
+    this.scene.add(this.leftPageMesh, this.rightPageMesh)
+  }
+
+  // ─── 交互 ────────────────────────────────────────────────────────────────────
+
+  private setupInteraction() {
+    const el = this.renderer.domElement
+    el.addEventListener('mousedown', this.onMouseDown)
+    el.addEventListener('mousemove', this.onMouseMove)
+    el.addEventListener('mouseup', this.onMouseUp)
+    el.addEventListener('mouseleave', this.onMouseUp)
+    el.addEventListener('touchstart', this.onTouchStart, { passive: true })
+    el.addEventListener('touchmove', this.onTouchMove, { passive: false })
+    el.addEventListener('touchend', this.onTouchEnd)
+  }
+
+  private onMouseDown = (e: MouseEvent) => this.startDrag(e.clientX)
+  private onMouseMove = (e: MouseEvent) => this.moveDrag(e.clientX)
+  private onMouseUp = () => this.endDrag()
+  private onTouchStart = (e: TouchEvent) => {
+    if (e.touches.length === 1) this.startDrag(e.touches[0].clientX)
+  }
+  private onTouchMove = (e: TouchEvent) => {
+    if (this.drag.active && e.touches.length === 1) {
+      e.preventDefault()
+      this.moveDrag(e.touches[0].clientX)
+    }
+  }
+  private onTouchEnd = () => this.endDrag()
+
+  private startDrag(clientX: number) {
+    if (this.isAnimating || this.pageData.length === 0 || this.flipGroup) return
+
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    const x = clientX - rect.left
+    const mid = rect.width / 2
+    const total = Math.ceil(this.pageData.length / 2)
+
+    if (x > mid && this.currentSpread < total - 1) {
+      this.drag = { active: true, startX: clientX, progress: 0, direction: 'forward' }
+      this.beginFlipSetup('forward')
+    } else if (x <= mid && this.currentSpread > 0) {
+      this.drag = { active: true, startX: clientX, progress: 0, direction: 'backward' }
+      this.beginFlipSetup('backward')
+    }
+  }
+
+  private moveDrag(clientX: number) {
+    if (!this.drag.active || !this.flipGroup || !this.flipGeo) return
+
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    const dx =
+      this.drag.direction === 'forward'
+        ? this.drag.startX - clientX
+        : clientX - this.drag.startX
+
+    const progress = Math.max(0, Math.min(1, dx / (rect.width * 0.5)))
+    this.drag.progress = progress
+
+    const angle = this.drag.direction === 'forward' ? -progress * Math.PI : progress * Math.PI
+    this.flipGroup.rotation.y = angle
+
+    if (progress > 0.48) this.revealUnderPage(this.drag.direction)
+    this.applyBow(progress, this.drag.direction)
+  }
+
+  private endDrag() {
+    if (!this.drag.active) return
+    this.drag.active = false
+
+    if (!this.flipGroup) return
+
+    if (this.drag.progress > 0.42) {
+      this.completeFlip(this.drag.direction, this.drag.progress)
+    } else {
+      this.cancelFlip(this.drag.direction, this.drag.progress)
+    }
+  }
+
+  // ─── 翻页核心逻辑 ────────────────────────────────────────────────────────────
 
   /**
-   * 加载页面数据
+   * 创建翻页组，配置正反面纹理，隐藏对应静态页
    */
-  loadPages(pageData: PageData[]): void {
-    // 清除旧页面
-    this.pages.forEach((page) => {
-      this.scene.remove(page)
-      if (page.geometry) page.geometry.dispose()
-      const materials = Array.isArray(page.material) ? page.material : [page.material]
-      materials.forEach((mat) => mat.dispose())
-    })
-    this.pageTextures.forEach((tex) => tex.dispose())
-    this.pageMaterials.forEach((mat) => mat.dispose())
+  private beginFlipSetup(direction: 'forward' | 'backward') {
+    if (this.flipGroup) return
 
-    this.pages = []
-    this.pageTextures = []
-    this.pageMaterials = []
+    const { PAGE_W, PAGE_H, CURL_SEGS } = this
 
-    // 创建新页面
-    pageData.forEach((data, index) => {
-      const page = this.createPage(data, index)
-      this.pages.push(page)
-      this.scene.add(page)
-    })
+    // 几何体：向书脊一侧平移，使左边缘位于 x=0（书脊处）
+    const geo = new THREE.PlaneGeometry(PAGE_W, PAGE_H, CURL_SEGS, 1)
+    direction === 'forward'
+      ? geo.translate(PAGE_W / 2, 0, 0)   // x: 0 ~ W  (右页)
+      : geo.translate(-PAGE_W / 2, 0, 0)  // x: -W ~ 0 (左页)
 
-    // 设置初始位置
-    this.arrangePages()
+    // 保存原始 X 坐标（用于弓形变形）
+    const pos = geo.attributes.position as THREE.BufferAttribute
+    const origX = new Float32Array(pos.count)
+    for (let i = 0; i < pos.count; i++) origX[i] = pos.getX(i)
+    this.flipOrigX = origX
+    this.flipGeo = geo
+
+    // 正面纹理（初始朝向观察者）
+    const frontIdx = direction === 'forward'
+      ? this.currentSpread * 2 + 1      // 当前右页
+      : this.currentSpread * 2          // 当前左页
+    // 背面纹理（翻转后朝向观察者）
+    const backIdx = direction === 'forward'
+      ? (this.currentSpread + 1) * 2    // 下一左页
+      : (this.currentSpread - 1) * 2 + 1 // 上一右页
+
+    const frontTex = this.texCache.get(frontIdx) ?? this.blankTex
+    const backTex = this.makeBackTex(this.texCache.get(backIdx) ?? this.blankTex)
+
+    const frontMesh = new THREE.Mesh(
+      geo,
+      new THREE.MeshStandardMaterial({ map: frontTex, side: THREE.FrontSide, roughness: 0.72 })
+    )
+    const backMesh = new THREE.Mesh(
+      geo,
+      new THREE.MeshStandardMaterial({ map: backTex, side: THREE.BackSide, roughness: 0.72 })
+    )
+    frontMesh.castShadow = true
+    backMesh.castShadow = true
+
+    const group = new THREE.Group()
+    group.add(frontMesh, backMesh)
+    group.position.z = 2  // 保证在静态页之前渲染，避免 z-fighting
+    this.scene.add(group)
+    this.flipGroup = group
+
+    // 隐藏被翻动的静态页，预先更新对侧静态页纹理（翻过去后显露）
+    if (direction === 'forward') {
+      this.rightPageMesh.visible = false
+      this.setPageTex(this.rightPageMesh, (this.currentSpread + 1) * 2 + 1)
+    } else {
+      this.leftPageMesh.visible = false
+      this.setPageTex(this.leftPageMesh, (this.currentSpread - 1) * 2)
+    }
   }
 
-  /**
-   * 创建单页 3D 对象
-   */
-  private createPage(data: PageData, index: number): THREE.Mesh {
-    const { pageWidth, pageHeight, pageThickness } = this.config
+  /** 弓形顶点变形（模拟纸张卷曲） */
+  private applyBow(t: number, direction: 'forward' | 'backward') {
+    if (!this.flipGeo || !this.flipOrigX) return
+    const { PAGE_W, MAX_BOW } = this
+    const pos = this.flipGeo.attributes.position as THREE.BufferAttribute
 
-    // 创建页面几何体
-    const geometry = new THREE.BoxGeometry(pageWidth, pageHeight, pageThickness, 1, this.config.curlSegments, 1)
+    for (let i = 0; i < pos.count; i++) {
+      const ox = this.flipOrigX[i]
+      // u=0 在书脊处（轴心），u=1 在页面远端
+      const u = direction === 'forward' ? ox / PAGE_W : -ox / PAGE_W
+      const bow = Math.sin(Math.PI * t) * MAX_BOW * Math.sqrt(Math.max(0, u))
+      pos.setZ(i, bow)
+    }
 
-    // 加载纹理
-    const textureLoader = new THREE.TextureLoader()
-    const texture = textureLoader.load(data.imageUrl)
-    texture.minFilter = THREE.LinearFilter
-    texture.magFilter = THREE.LinearFilter
-    this.pageTextures.push(texture)
-
-    // 创建材质
-    const pageMaterial = new THREE.MeshStandardMaterial({
-      map: texture,
-      roughness: 0.6,
-      metalness: 0.1,
-      side: THREE.DoubleSide,
-    })
-
-    const edgeMaterial = new THREE.MeshStandardMaterial({
-      color: 0xf5f5f5,
-      roughness: 0.8,
-    })
-
-    // 追踪 material 以便后续 dispose
-    this.pageMaterials.push(pageMaterial, edgeMaterial)
-
-    // BoxGeometry 有 6 个面：右、左、上、下、前、后
-    const materials = [
-      edgeMaterial, // 右
-      edgeMaterial, // 左
-      edgeMaterial, // 上
-      edgeMaterial, // 下
-      pageMaterial, // 前
-      pageMaterial, // 后
-    ]
-
-    const mesh = new THREE.Mesh(geometry, materials)
-    mesh.castShadow = true
-    mesh.receiveShadow = true
-    mesh.userData = { pageIndex: index, originalY: 0 }
-
-    return mesh
+    pos.needsUpdate = true
+    this.flipGeo.computeVertexNormals()
   }
 
-  /**
-   * 排列页面位置（书本效果）
-   */
-  private arrangePages(): void {
-    const { pageWidth } = this.config
-
-    this.pages.forEach((page, index) => {
-      const isRight = index % 2 === 0
-      const spreadIndex = Math.floor(index / 2)
-
-      if (this.viewMode === 'double') {
-        // 双页模式：偶数页在右，奇数页在左
-        const xOffset = isRight ? pageWidth / 2 : -pageWidth / 2
-        page.position.set(xOffset, 0, -spreadIndex * 0.5)
-        page.rotation.y = isRight ? 0 : 0
-      } else {
-        // 单页模式
-        page.position.set(0, 0, -index * 0.5)
-        page.rotation.y = 0
-      }
-    })
+  /** 当翻页过半时，显露被遮挡的静态页 */
+  private revealUnderPage(direction: 'forward' | 'backward') {
+    if (direction === 'forward' && !this.rightPageMesh.visible) {
+      this.rightPageMesh.visible = true
+    } else if (direction === 'backward' && !this.leftPageMesh.visible) {
+      this.leftPageMesh.visible = true
+    }
   }
 
-  /**
-   * 翻页动画
-   */
-  async flipTo(targetPageIndex: number): Promise<void> {
-    if (this.isAnimating || targetPageIndex < 0 || targetPageIndex >= this.pages.length) return
-
+  /** 完成翻页（动画到终点） */
+  private completeFlip(direction: 'forward' | 'backward', fromProgress: number) {
+    if (!this.flipGroup) return
     this.isAnimating = true
 
-    // 根据 viewMode 确定当前可见页索引
-    const currentPageIndex = this.viewMode === 'double'
-      ? this.currentSpread * 2
-      : this.currentSpread
+    const group = this.flipGroup
+    const target = direction === 'forward' ? -Math.PI : Math.PI
+    const duration = this.FLIP_DUR * (1 - fromProgress)
 
-    const currentPage = this.pages[currentPageIndex]
-    const targetPage = this.pages[targetPageIndex]
+    gsap.to(group.rotation, {
+      y: target,
+      duration: Math.max(0.1, duration),
+      ease: 'power2.inOut',
+      onUpdate: () => {
+        const t = Math.abs(group.rotation.y) / Math.PI
+        if (t > 0.48) this.revealUnderPage(direction)
+        this.applyBow(t, direction)
+      },
+      onComplete: () => {
+        this.finishFlip(direction)
+      },
+    })
+  }
 
-    if (!currentPage || !targetPage) {
-      this.isAnimating = false
+  /** 取消翻页（回弹） */
+  private cancelFlip(direction: 'forward' | 'backward', fromProgress: number) {
+    if (!this.flipGroup) return
+    this.isAnimating = true
+
+    const group = this.flipGroup
+
+    gsap.to(group.rotation, {
+      y: 0,
+      duration: Math.max(0.12, this.FLIP_DUR * fromProgress * 0.8),
+      ease: 'power3.out',
+      onUpdate: () => {
+        const t = Math.abs(group.rotation.y) / Math.PI
+        this.applyBow(t, direction)
+      },
+      onComplete: () => {
+        // 恢复静态页
+        if (direction === 'forward') {
+          this.setPageTex(this.rightPageMesh, this.currentSpread * 2 + 1)
+          this.rightPageMesh.visible = true
+        } else {
+          this.setPageTex(this.leftPageMesh, this.currentSpread * 2)
+          this.leftPageMesh.visible = true
+        }
+        this.cleanupFlipGroup()
+        this.isAnimating = false
+      },
+    })
+  }
+
+  /** 翻页完成后更新状态 */
+  private finishFlip(direction: 'forward' | 'backward') {
+    const next = direction === 'forward' ? this.currentSpread + 1 : this.currentSpread - 1
+    this.currentSpread = next
+
+    // 更新双侧静态页为新跨页内容
+    this.setPageTex(this.leftPageMesh, next * 2)
+    this.setPageTex(this.rightPageMesh, next * 2 + 1)
+    this.leftPageMesh.visible = true
+    this.rightPageMesh.visible = true
+
+    this.cleanupFlipGroup()
+    this.isAnimating = false
+
+    // 预加载相邻跨页
+    void this.preloadSpread(next + 1)
+    void this.preloadSpread(next - 1)
+
+    // 通知外部（同步 store）
+    this.onFlipComplete?.(next * 2 + 1)
+  }
+
+  private cleanupFlipGroup() {
+    if (!this.flipGroup) return
+    this.flipGroup.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose()
+        const mats = Array.isArray(child.material) ? child.material : [child.material]
+        mats.forEach((m: THREE.Material) => m.dispose())
+      }
+    })
+    this.scene.remove(this.flipGroup)
+    this.flipGroup = null
+    this.flipGeo = null
+    this.flipOrigX = null
+  }
+
+  // ─── 公开 API ────────────────────────────────────────────────────────────────
+
+  /**
+   * 加载页面数据，立即显示第 0 跨页
+   */
+  loadPages(pageData: PageData[]): void {
+    this.texCache.forEach((t) => t.dispose())
+    this.texCache.clear()
+    this.pageData = pageData
+    this.currentSpread = 0
+
+    // 预加载前 4 页
+    void this.preloadRange(0, Math.min(3, pageData.length - 1)).then(() => {
+      this.showSpread(0)
+    })
+    // 继续后台预加载后续页面
+    void this.preloadRange(4, Math.min(7, pageData.length - 1))
+  }
+
+  /**
+   * 翻到目标页（0-indexed）
+   */
+  async flipTo(targetPageIndex: number): Promise<void> {
+    if (this.pageData.length === 0) return
+
+    const targetSpread = Math.floor(targetPageIndex / 2)
+    if (targetSpread === this.currentSpread) return
+
+    // 多跨页跳转：直接切换，不播动画
+    if (Math.abs(targetSpread - this.currentSpread) > 1) {
+      if (this.isAnimating) return
+      this.currentSpread = targetSpread
+      await this.preloadSpread(targetSpread)
+      this.showSpread(targetSpread)
       return
     }
 
-    // 使用 GSAP 实现翻页动画
-    await gsap.to(currentPage.rotation, {
-      y: -Math.PI * 0.95,
-      duration: this.config.flipDuration,
-      ease: 'power2.inOut',
+    const direction = targetSpread > this.currentSpread ? 'forward' : 'backward'
+    return this.programmaticFlip(direction)
+  }
+
+  /** 程序触发翻页（按钮 / 键盘） */
+  private async programmaticFlip(direction: 'forward' | 'backward'): Promise<void> {
+    if (this.isAnimating || this.flipGroup) return
+
+    const total = Math.ceil(this.pageData.length / 2)
+    if (direction === 'forward' && this.currentSpread >= total - 1) return
+    if (direction === 'backward' && this.currentSpread <= 0) return
+
+    this.isAnimating = true
+
+    const next = direction === 'forward' ? this.currentSpread + 1 : this.currentSpread - 1
+    await this.preloadSpread(next)
+
+    this.beginFlipSetup(direction)
+
+    return new Promise<void>((resolve) => {
+      const group = this.flipGroup!
+      const target = direction === 'forward' ? -Math.PI : Math.PI
+
+      gsap.to(group.rotation, {
+        y: target,
+        duration: this.FLIP_DUR,
+        ease: 'power2.inOut',
+        onUpdate: () => {
+          const t = Math.abs(group.rotation.y) / Math.PI
+          if (t > 0.48) this.revealUnderPage(direction)
+          this.applyBow(t, direction)
+        },
+        onComplete: () => {
+          this.finishFlip(direction)
+          resolve()
+        },
+      })
     })
-
-    this.currentSpread = this.viewMode === 'double'
-      ? Math.floor(targetPageIndex / 2)
-      : targetPageIndex
-
-    this.arrangePages()
-
-    this.isAnimating = false
   }
 
-  /**
-   * 翻到下一页
-   */
-  async flipNext(): Promise<void> {
-    const step = this.viewMode === 'double' ? 2 : 1
-    const nextIndex = (this.currentSpread + 1) * step
-    if (nextIndex < this.pages.length) {
-      await this.flipTo(nextIndex)
-    }
-  }
-
-  /**
-   * 翻到上一页
-   */
-  async flipPrev(): Promise<void> {
-    const step = this.viewMode === 'double' ? 2 : 1
-    const prevIndex = (this.currentSpread - 1) * step
-    if (prevIndex >= 0) {
-      await this.flipTo(prevIndex)
-    }
-  }
-
-  /**
-   * 缩放
-   */
   zoom(scale: number): void {
-    const clampedScale = Math.max(0.25, Math.min(4, scale))
-    gsap.to(this.camera.position, {
-      z: 1200 / clampedScale,
-      duration: 0.3,
-      ease: 'power2.out',
-    })
+    const z = 1200 / Math.max(0.25, Math.min(4, scale))
+    gsap.to(this.camera.position, { z, duration: 0.3, ease: 'power2.out' })
   }
 
-  /**
-   * 平移
-   */
-  pan(deltaX: number, deltaY: number): void {
-    this.camera.position.x += deltaX
-    this.camera.position.y -= deltaY
-  }
-
-  /**
-   * 设置视图模式
-   */
-  setViewMode(mode: ViewMode): void {
-    this.viewMode = mode
-    this.arrangePages()
-  }
-
-  /**
-   * 渲染循环
-   */
-  private animate = (): void => {
-    requestAnimationFrame(this.animate)
-    if (this.isVisible) {
-      this.renderer.render(this.scene, this.camera)
-    }
-  }
-
-  /**
-   * 窗口大小变化处理
-   */
-  private handleResize = (): void => {
-    if (!this.container) return
-
-    const width = this.container.clientWidth
-    const height = this.container.clientHeight
-
-    this.camera.aspect = width / height
-    this.camera.updateProjectionMatrix()
-    this.renderer.setSize(width, height)
-  }
-
-  private handleVisibilityChange = (): void => {
-    this.isVisible = !document.hidden
-  }
-
-  /**
-   * 获取当前页码（1-based）
-   */
   getCurrentPage(): number {
-    if (this.viewMode === 'double') {
-      return this.currentSpread * 2 + 1
-    }
-    return this.currentSpread + 1
+    return this.currentSpread * 2 + 1
   }
 
-  /**
-   * 获取总页数
-   */
   getTotalPages(): number {
-    return this.pages.length
+    return this.pageData.length
   }
 
-  /**
-   * 是否正在动画中
-   */
   getIsAnimating(): boolean {
     return this.isAnimating
   }
 
-  /**
-   * 销毁引擎
-   */
-  destroy(): void {
-    window.removeEventListener('resize', this.handleResize)
-    document.removeEventListener('visibilitychange', this.handleVisibilityChange)
-    this.renderer.dispose()
-    this.pages.forEach((page) => {
-      if (page.geometry) page.geometry.dispose()
-      // dispose 所有 material
-      const materials = Array.isArray(page.material) ? page.material : [page.material]
-      materials.forEach((mat) => mat.dispose())
+  // ─── 工具方法 ────────────────────────────────────────────────────────────────
+
+  private showSpread(spreadIndex: number) {
+    this.setPageTex(this.leftPageMesh, spreadIndex * 2)
+    this.setPageTex(this.rightPageMesh, spreadIndex * 2 + 1)
+    this.leftPageMesh.visible = true
+    this.rightPageMesh.visible = true
+  }
+
+  private setPageTex(mesh: THREE.Mesh, pageIndex: number) {
+    const tex =
+      pageIndex >= 0 && pageIndex < this.pageData.length
+        ? (this.texCache.get(pageIndex) ?? this.blankTex)
+        : this.blankTex
+    const mat = mesh.material as THREE.MeshStandardMaterial
+    mat.map = tex
+    mat.needsUpdate = true
+  }
+
+  /** 创建水平镜像纹理（用于翻页背面，保证内容方向正确） */
+  private makeBackTex(src: THREE.Texture): THREE.Texture {
+    const clone = src.clone()
+    clone.wrapS = THREE.RepeatWrapping
+    clone.repeat.set(-1, 1)
+    clone.offset.set(1, 0)
+    return clone
+  }
+
+  private makeBlankTex(): THREE.Texture {
+    const canvas = document.createElement('canvas')
+    canvas.width = 4
+    canvas.height = 4
+    const ctx = canvas.getContext('2d')!
+    ctx.fillStyle = '#ede8df'
+    ctx.fillRect(0, 0, 4, 4)
+    return new THREE.CanvasTexture(canvas)
+  }
+
+  private async preloadRange(start: number, end: number): Promise<void> {
+    if (start > end) return
+    await Promise.all(
+      Array.from({ length: end - start + 1 }, (_, i) => this.loadTex(start + i))
+    )
+  }
+
+  private async preloadSpread(spreadIndex: number): Promise<void> {
+    if (spreadIndex < 0 || spreadIndex >= Math.ceil(this.pageData.length / 2)) return
+    const l = spreadIndex * 2
+    const r = l + 1
+    await Promise.all([
+      this.loadTex(l),
+      r < this.pageData.length ? this.loadTex(r) : Promise.resolve(),
+    ])
+  }
+
+  private loadTex(pageIndex: number): Promise<THREE.Texture> {
+    if (pageIndex < 0 || pageIndex >= this.pageData.length)
+      return Promise.resolve(this.blankTex)
+    if (this.texCache.has(pageIndex))
+      return Promise.resolve(this.texCache.get(pageIndex)!)
+
+    return new Promise((resolve) => {
+      const loader = new THREE.TextureLoader()
+      loader.load(
+        this.pageData[pageIndex].imageUrl,
+        (tex) => {
+          tex.minFilter = THREE.LinearFilter
+          tex.magFilter = THREE.LinearFilter
+          tex.colorSpace = THREE.SRGBColorSpace
+          this.texCache.set(pageIndex, tex)
+          resolve(tex)
+        },
+        undefined,
+        () => {
+          this.texCache.set(pageIndex, this.blankTex)
+          resolve(this.blankTex)
+        }
+      )
     })
-    this.pageTextures.forEach((tex) => tex.dispose())
-    this.pageMaterials.forEach((mat) => mat.dispose())
-    if (this.container && this.renderer.domElement.parentNode === this.container) {
-      this.container.removeChild(this.renderer.domElement)
-    }
+  }
+
+  private fitCamera() {
+    const { PAGE_W, PAGE_H } = this
+    const aspect = this.container.clientWidth / this.container.clientHeight
+    const fovY = (45 * Math.PI) / 180
+    const fovX = 2 * Math.atan(Math.tan(fovY / 2) * aspect)
+    const dW = (PAGE_W + 120) / Math.tan(fovX / 2)
+    const dH = (PAGE_H / 2 + 80) / Math.tan(fovY / 2)
+    this.camera.position.set(0, 0, Math.max(dW, dH))
+    this.camera.updateProjectionMatrix()
+  }
+
+  private animate = () => {
+    this.animFrameId = requestAnimationFrame(this.animate)
+    if (this.isVisible) this.renderer.render(this.scene, this.camera)
+  }
+
+  private handleResize = () => {
+    const w = this.container.clientWidth
+    const h = this.container.clientHeight
+    this.camera.aspect = w / h
+    this.camera.updateProjectionMatrix()
+    this.renderer.setSize(w, h)
+    this.fitCamera()
+  }
+
+  private handleVisibility = () => {
+    this.isVisible = !document.hidden
+  }
+
+  destroy(): void {
+    cancelAnimationFrame(this.animFrameId)
+    window.removeEventListener('resize', this.handleResize)
+    document.removeEventListener('visibilitychange', this.handleVisibility)
+
+    const el = this.renderer.domElement
+    el.removeEventListener('mousedown', this.onMouseDown)
+    el.removeEventListener('mousemove', this.onMouseMove)
+    el.removeEventListener('mouseup', this.onMouseUp)
+    el.removeEventListener('mouseleave', this.onMouseUp)
+    el.removeEventListener('touchstart', this.onTouchStart)
+    el.removeEventListener('touchmove', this.onTouchMove)
+    el.removeEventListener('touchend', this.onTouchEnd)
+
+    this.cleanupFlipGroup()
+    this.texCache.forEach((t) => t.dispose())
+    this.texCache.clear()
+
+    this.leftPageMesh.geometry.dispose()
+    ;(this.leftPageMesh.material as THREE.Material).dispose()
+    this.rightPageMesh.geometry.dispose()
+    ;(this.rightPageMesh.material as THREE.Material).dispose()
+
+    this.renderer.dispose()
+    if (el.parentNode === this.container) this.container.removeChild(el)
   }
 }

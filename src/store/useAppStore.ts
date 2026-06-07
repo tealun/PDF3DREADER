@@ -40,6 +40,7 @@ interface AppState {
 
   // Actions
   setPDFDocument: (doc: PDFDocument) => void
+  clearDocument: () => void
   setPages: (pages: PageData[]) => void
   setLoading: (loading: boolean) => void
   setLoadProgress: (progress: number) => void
@@ -118,6 +119,14 @@ export const useAppStore = create<AppState>()(
       set((state) => {
         state.pdfDocument = doc
         state.flipBook.totalPages = doc.numPages
+      }),
+
+    clearDocument: () =>
+      set((state) => {
+        state.pdfDocument = null
+        state.pages = []
+        state.flipBook.currentPage = 1
+        state.flipBook.totalPages = 0
       }),
 
     setPages: (pages) =>

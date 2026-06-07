@@ -6,7 +6,8 @@ import { cn } from '@/lib/utils'
 export function FlipBookViewer() {
   const containerRef = useRef<HTMLDivElement>(null)
   const engineRef = useRef<FlipBookEngine | null>(null)
-  const flippingRef = useRef(false)
+  const pendingFlipRef = useRef(false)
+
   const {
     pages,
     flipBook,
@@ -16,19 +17,28 @@ export function FlipBookViewer() {
     setIsFlipping,
   } = useAppStore()
 
-  // 初始化 3D 引擎
+  // 初始化引擎
   useEffect(() => {
     if (!containerRef.current || engineRef.current) return
 
-    const engine = new FlipBookEngine(containerRef.current, {
-      pageWidth: 400,
-      pageHeight: 600,
-      pageThickness: 2,
-      curlSegments: 30,
-      shadowIntensity: 0.3,
-      flipDuration: 0.6,
-      pageRigid: 0.5,
-    })
+    const engine = new FlipBookEngine(
+      containerRef.current,
+      {
+        pageWidth: 400,
+        pageHeight: 580,
+        curlSegments: 28,
+        flipDuration: 0.65,
+        pageThickness: 2,
+        shadowIntensity: 0.3,
+        pageRigid: 0.5,
+      },
+      // 拖拽翻页完成后同步 store
+      (page) => {
+        goToPage(page)
+        setIsFlipping(false)
+        pendingFlipRef.current = false
+      }
+    )
 
     engineRef.current = engine
 
@@ -36,6 +46,7 @@ export function FlipBookViewer() {
       engine.destroy()
       engineRef.current = null
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // 加载页面数据
@@ -45,28 +56,28 @@ export function FlipBookViewer() {
     }
   }, [pages])
 
-  // 监听 zoom 变化，同步到 3D 引擎
+  // 监听 zoom 变化
   useEffect(() => {
-    if (engineRef.current) {
-      engineRef.current.zoom(flipBook.zoom)
-    }
+    engineRef.current?.zoom(flipBook.zoom)
   }, [flipBook.zoom])
 
-  // 监听页码变化，执行翻页动画（带竞态防护）
+  // 监听页码变化，触发程序翻页
   useEffect(() => {
     const engine = engineRef.current
-    if (!engine || pages.length === 0) return
-    if (flippingRef.current) return
+    if (!engine || pages.length === 0 || pendingFlipRef.current) return
 
-    const currentEnginePage = engine.getCurrentPage()
-    if (flipBook.currentPage !== currentEnginePage && !engine.getIsAnimating()) {
-      flippingRef.current = true
+    // 比较跨页索引（双页模式下两页对应同一跨页）
+    const engineSpread = Math.floor((engine.getCurrentPage() - 1) / 2)
+    const targetSpread = Math.floor((flipBook.currentPage - 1) / 2)
+
+    if (targetSpread !== engineSpread && !engine.getIsAnimating()) {
+      pendingFlipRef.current = true
       setIsFlipping(true)
       engine.flipTo(flipBook.currentPage - 1).then(() => {
-        flippingRef.current = false
+        pendingFlipRef.current = false
         setIsFlipping(false)
       }).catch(() => {
-        flippingRef.current = false
+        pendingFlipRef.current = false
         setIsFlipping(false)
       })
     }
@@ -112,25 +123,27 @@ export function FlipBookViewer() {
       {/* 3D 渲染容器 */}
       <div
         ref={containerRef}
-        className={cn(
-          'w-full h-full',
-          'cursor-grab active:cursor-grabbing'
-        )}
+        className="w-full h-full"
         style={{ touchAction: 'none' }}
       />
 
-      {/* 左右翻页按钮（悬浮） */}
-      <FlipButton direction="left" onClick={prevPage} disabled={flipBook.currentPage <= 1 || flipBook.isFlipping} aria-label="上一页" />
-      <FlipButton direction="right" onClick={nextPage} disabled={flipBook.currentPage >= flipBook.totalPages || flipBook.isFlipping} aria-label="下一页" />
+      {/* 左右翻页箭头（悬浮） */}
+      <FlipButton
+        direction="left"
+        onClick={prevPage}
+        disabled={flipBook.currentPage <= 1 || flipBook.isFlipping}
+        aria-label="上一页"
+      />
+      <FlipButton
+        direction="right"
+        onClick={nextPage}
+        disabled={flipBook.currentPage >= flipBook.totalPages || flipBook.isFlipping}
+        aria-label="下一页"
+      />
 
       {/* 页码指示器 */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full glass-panel text-xs text-white/50 pointer-events-none">
-        第 {flipBook.currentPage} 页 / 共 {flipBook.totalPages} 页
-      </div>
-
-      {/* 当前模式标签 */}
-      <div className="absolute top-4 right-4 px-3 py-1 rounded-full glass-panel text-[10px] text-white/30 uppercase tracking-wider">
-        {flipBook.viewMode === 'double' ? '双页模式' : flipBook.viewMode === 'single' ? '单页模式' : '连续滚动'}
+      <div className="absolute bottom-5 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full glass-panel text-xs text-white/40 pointer-events-none select-none">
+        {flipBook.currentPage} / {flipBook.totalPages}
       </div>
     </div>
   )
@@ -140,7 +153,7 @@ function FlipButton({
   direction,
   onClick,
   disabled,
-  'aria-label': ariaLabel,
+  'aria-label': label,
 }: {
   direction: 'left' | 'right'
   onClick: () => void
@@ -151,23 +164,18 @@ function FlipButton({
     <button
       onClick={onClick}
       disabled={disabled}
-      aria-label={ariaLabel}
+      aria-label={label}
       className={cn(
         'absolute top-1/2 -translate-y-1/2',
-        'w-12 h-24 flex items-center justify-center',
-        'glass-panel rounded-lg',
-        'text-white/40 hover:text-white hover:bg-white/10',
+        'w-10 h-20 flex items-center justify-center',
+        'rounded-lg glass-panel',
+        'text-white/30 hover:text-white/80 hover:bg-white/8',
         'transition-all duration-200',
         'disabled:opacity-0 disabled:pointer-events-none',
-        direction === 'left' ? 'left-4' : 'right-4'
+        direction === 'left' ? 'left-3' : 'right-3'
       )}
     >
-      <svg
-        className="w-6 h-6"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
+      <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
         {direction === 'left' ? (
           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
         ) : (
