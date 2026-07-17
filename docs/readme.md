@@ -17,6 +17,7 @@
 3. [`00-core/00_02_Architecture.md`](00-core/00_02_Architecture.md) — 技术架构与数据流
 4. [`00-core/00_03_Components.md`](00-core/00_03_Components.md) — 组件结构与状态管理
 5. [`88-planning/88_02_Development_Roadmap.md`](88-planning/88_02_Development_Roadmap.md) — 开发路线图
+6. [`88-planning/88_03_PDF_Access_Performance_Remediation.md`](88-planning/88_03_PDF_Access_Performance_Remediation.md) — PDF 接入与性能整改指导方案
 
 ## 文档维护规则
 
