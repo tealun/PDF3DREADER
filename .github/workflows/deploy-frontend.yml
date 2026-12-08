@@ -4,14 +4,16 @@
 #
 # 部署策略：
 #   1. npm ci 安装依赖
-#   2. npm run build 生成 dist/（tsc + Vite 打包）
-#   3. rsync --delete 将 dist/ 同步到服务器静态目录
+#   2. lint + test + build 质量门禁
+#   3. 备份当前版本后同步 dist/
+#   4. 线上健康检查失败时自动恢复备份
 #
 # 必需 GitHub Secrets（Settings → Secrets and variables → Actions）：
 #   SSH_HOST       服务器 IP 或域名
 #   SSH_USER       登录用户名，例：root
 #   SSH_PASSWORD   SSH 登录密码
 #   SSH_PORT       SSH 端口（可选，默认 22）
+#   DEPLOY_URL      部署后的公开健康检查 URL
 #
 # 部署目标目录：/www/wwwroot/PDF3DREADER/
 # 服务器 Nginx 直接托管 dist/ 产物，无需 Node.js 进程
@@ -43,6 +45,7 @@ env:
 
 jobs:
   build-and-deploy:
+    environment: production
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -51,11 +54,17 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: 安装依赖
         run: npm ci
+
+      - name: 代码检查
+        run: npm run lint
+
+      - name: 自动化测试
+        run: npm test
 
       - name: 构建
         run: npm run build
@@ -66,11 +75,29 @@ jobs:
       - name: rsync 同步 dist/ 到服务器
         env:
           SSHPASS: ${{ secrets.SSH_PASSWORD }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT || 22 }}
+          DEPLOY_URL: ${{ secrets.DEPLOY_URL }}
         run: |
+          set -euo pipefail
+          backup="${DEPLOY_PATH}.backup-${GITHUB_RUN_ID}"
+          remote="${SSH_USER}@${SSH_HOST}"
+          ssh_cmd="sshpass -e ssh -p ${SSH_PORT} -o StrictHostKeyChecking=accept-new"
+
+          $ssh_cmd "$remote" "mkdir -p '${DEPLOY_PATH}' && tar -C '${DEPLOY_PATH}' -czf '${backup}.tar.gz' ."
           sshpass -e rsync -avz --delete \
-            -e "ssh -p ${{ secrets.SSH_PORT || 22 }} -o StrictHostKeyChecking=accept-new" \
+            -e "ssh -p ${SSH_PORT} -o StrictHostKeyChecking=accept-new" \
             dist/ \
-            ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:${{ env.DEPLOY_PATH }}/
+            "${remote}:${DEPLOY_PATH}/"
+
+          if ! curl --fail --silent --show-error --retry 5 --retry-delay 3 "$DEPLOY_URL" > /dev/null; then
+            echo "健康检查失败，正在回滚"
+            $ssh_cmd "$remote" "rm -rf '${DEPLOY_PATH:?}'/* && tar -C '${DEPLOY_PATH}' -xzf '${backup}.tar.gz'"
+            exit 1
+          fi
+
+          $ssh_cmd "$remote" "rm -f '${backup}.tar.gz'"
 
       - name: 完成
-        run: echo "✅ 部署完成：dist/ 已同步至服务器 ${{ env.DEPLOY_PATH }}"
+        run: echo "✅ 部署完成且健康检查通过：${{ secrets.DEPLOY_URL }}"

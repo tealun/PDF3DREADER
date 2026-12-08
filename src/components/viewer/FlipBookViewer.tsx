@@ -7,6 +7,7 @@ export function FlipBookViewer() {
   const containerRef = useRef<HTMLDivElement>(null)
   const engineRef = useRef<FlipBookEngine | null>(null)
   const pendingFlipRef = useRef(false)
+  const currentPageRef = useRef(1)
 
   const {
     pages,
@@ -16,6 +17,7 @@ export function FlipBookViewer() {
     prevPage,
     setIsFlipping,
   } = useAppStore()
+  currentPageRef.current = flipBook.currentPage
 
   // 初始化引擎
   useEffect(() => {
@@ -61,16 +63,17 @@ export function FlipBookViewer() {
     engineRef.current?.zoom(flipBook.zoom)
   }, [flipBook.zoom])
 
+  // 单页/双页使用不同布局与页码模型。
+  useEffect(() => {
+    engineRef.current?.setViewMode(flipBook.viewMode, currentPageRef.current - 1)
+  }, [flipBook.viewMode])
+
   // 监听页码变化，触发程序翻页
   useEffect(() => {
     const engine = engineRef.current
     if (!engine || pages.length === 0 || pendingFlipRef.current) return
 
-    // 比较跨页索引（双页模式下两页对应同一跨页）
-    const engineSpread = Math.floor((engine.getCurrentPage() - 1) / 2)
-    const targetSpread = Math.floor((flipBook.currentPage - 1) / 2)
-
-    if (targetSpread !== engineSpread && !engine.getIsAnimating()) {
+    if (!engine.isPageVisible(flipBook.currentPage - 1) && !engine.getIsAnimating()) {
       pendingFlipRef.current = true
       setIsFlipping(true)
       engine.flipTo(flipBook.currentPage - 1).then(() => {
@@ -81,7 +84,7 @@ export function FlipBookViewer() {
         setIsFlipping(false)
       })
     }
-  }, [flipBook.currentPage, pages.length, setIsFlipping])
+  }, [flipBook.currentPage, flipBook.viewMode, pages.length, setIsFlipping])
 
   // 键盘快捷键
   const handleKeyDown = useCallback(
