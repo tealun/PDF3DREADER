@@ -449,7 +449,7 @@ export class FlipBookEngine {
   }
 
   /** 翻页完成后更新状态 */
-  private finishFlip(direction: 'forward' | 'backward') {
+  private finishFlip(direction: 'forward' | 'backward', targetPageIndex?: number) {
     const next = direction === 'forward' ? this.currentSpread + 1 : this.currentSpread - 1
     this.currentSpread = next
     this.currentPageIndex = next * 2
@@ -468,7 +468,7 @@ export class FlipBookEngine {
     void this.preloadSpread(next - 1)
 
     // 通知外部（同步 store）
-    this.onFlipComplete?.(next * 2 + 1)
+    this.onFlipComplete?.((targetPageIndex ?? this.currentPageIndex) + 1)
   }
 
   private cleanupFlipGroup() {
@@ -538,7 +538,7 @@ export class FlipBookEngine {
     }
 
     const direction = targetSpread > this.currentSpread ? 'forward' : 'backward'
-    return this.programmaticFlip(direction)
+    return this.programmaticFlip(direction, target)
   }
 
   setViewMode(mode: ViewMode, pageIndex: number): void {
@@ -549,6 +549,7 @@ export class FlipBookEngine {
     this.currentPageIndex = Math.max(0, Math.min(this.pageData.length - 1, pageIndex))
     this.currentSpread = Math.floor(this.currentPageIndex / 2)
     this.updateBindingVisibility()
+    if (mode === 'double') this.updatePageDimensions(this.pageData[0])
     this.showCurrentLayout()
     this.fitCamera()
   }
@@ -560,7 +561,7 @@ export class FlipBookEngine {
   }
 
   /** 程序触发翻页（按钮 / 键盘） */
-  private async programmaticFlip(direction: 'forward' | 'backward'): Promise<void> {
+  private async programmaticFlip(direction: 'forward' | 'backward', targetPageIndex: number): Promise<void> {
     if (this.isAnimating || this.flipGroup) return
 
     const total = Math.ceil(this.pageData.length / 2)
@@ -588,7 +589,7 @@ export class FlipBookEngine {
           this.applyBow(t, direction)
         },
         onComplete: () => {
-          this.finishFlip(direction)
+          this.finishFlip(direction, targetPageIndex)
           resolve()
         },
       })
@@ -676,6 +677,7 @@ export class FlipBookEngine {
 
   private showSinglePage(pageIndex: number) {
     this.currentPageIndex = pageIndex
+    this.updatePageDimensions(this.pageData[pageIndex])
     this.setPageTex(this.leftPageMesh, pageIndex)
     this.leftPageMesh.position.x = 0
     this.leftPageMesh.visible = true
