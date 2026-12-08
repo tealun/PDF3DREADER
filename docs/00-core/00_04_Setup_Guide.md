@@ -7,7 +7,7 @@
 
 ## 1. 前置依赖
 
-- Node.js 18+
+- Node.js 22+
 - npm 9+
 - 现代浏览器（支持 WebGL 2.0）
 - Git
@@ -121,6 +121,8 @@ PDF3DREADER/
 | `npm run dev` | 启动开发服务器 |
 | `npm run build` | 生产构建 |
 | `npm run preview` | 预览生产构建 |
+| `npm run lint` | ESLint 静态检查 |
+| `npm test` | 运行自动化测试 |
 | `npx tsc --noEmit` | TypeScript 类型检查 |
 
 ---
@@ -129,7 +131,7 @@ PDF3DREADER/
 
 ### 开始编码前必须确认
 
-- [ ] Node.js ≥ 18 (`node -v`)
+- [ ] Node.js ≥ 22 (`node -v`)
 - [ ] `npm install` 成功完成
 - [ ] `npm run dev` 成功运行，首页可访问
 - [ ] `npx tsc --noEmit` 无类型错误
@@ -143,12 +145,25 @@ PDF3DREADER/
 若后续接入后端服务，创建 `.env`：
 
 ```bash
-# AI 服务（可选）
-VITE_OPENAI_API_KEY=sk-...
-VITE_CLAUDE_API_KEY=sk-...
-
-# 后端 API（可选）
-VITE_API_BASE_URL=https://api.example.com
+# 后端 AI 代理 API（可选）
+VITE_AI_API_BASE_URL=https://api.example.com
 ```
 
-> 注意：以 `VITE_` 前缀开头的变量会被 Vite 自动暴露到客户端。
+> 安全要求：所有 `VITE_` 变量都会暴露到客户端，严禁存放 OpenAI、Claude 等服务密钥。密钥只能保存在服务端。
+
+---
+
+## 10. PDF 资源边界
+
+- 本地文件最大 50 MB。
+- 文档最大 200 页。
+- 累计页面渲染像素上限为 8000 万；超过限制会停止并释放已生成资源。
+- PDF.js Worker 随 Vite 产物本地发布，不依赖第三方 CDN。
+
+---
+
+## 11. 生产部署
+
+GitHub Actions 的 `Deploy Frontend` 工作流依次执行 `npm ci`、Lint、测试和构建。部署前备份线上目录，发布后访问 `DEPLOY_URL` 做健康检查；检查失败会自动恢复备份。
+
+生产环境需要配置 GitHub Secrets：`SSH_HOST`、`SSH_USER`、`SSH_PASSWORD`、可选的 `SSH_PORT`，以及必填的 `DEPLOY_URL`。建议在 GitHub `production` Environment 中启用人工审批和分支保护。

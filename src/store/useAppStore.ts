@@ -154,14 +154,19 @@ export const useAppStore = create<AppState>()(
     nextPage: () =>
       set((state) => {
         if (state.flipBook.currentPage < state.flipBook.totalPages) {
-          state.flipBook.currentPage += 1
+          const step = state.flipBook.viewMode === 'double' ? 2 : 1
+          state.flipBook.currentPage = Math.min(
+            state.flipBook.totalPages,
+            state.flipBook.currentPage + step
+          )
         }
       }),
 
     prevPage: () =>
       set((state) => {
         if (state.flipBook.currentPage > 1) {
-          state.flipBook.currentPage -= 1
+          const step = state.flipBook.viewMode === 'double' ? 2 : 1
+          state.flipBook.currentPage = Math.max(1, state.flipBook.currentPage - step)
         }
       }),
 

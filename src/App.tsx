@@ -48,7 +48,8 @@ function App() {
         }
       } catch (err) {
         console.error('PDF 加载失败', err)
-        addToast({ type: 'error', message: 'PDF 加载失败，请检查文件路径或文件是否损坏' })
+        const message = err instanceof Error ? err.message : 'PDF 加载失败，请检查文件路径或文件是否损坏'
+        addToast({ type: 'error', message })
       } finally {
         setLoading(false)
       }
@@ -127,7 +128,11 @@ function App() {
     <ErrorBoundary>
       <Layout>
         {pdfDocument === null ? (
-          <FileUpload onFileSelected={loadPDFSource} onLoadDemo={loadDemo} />
+          <FileUpload
+            onFileSelected={loadPDFSource}
+            onLoadDemo={loadDemo}
+            onValidationError={(message) => addToast({ type: 'error', message })}
+          />
         ) : (
           <FlipBookViewer />
         )}

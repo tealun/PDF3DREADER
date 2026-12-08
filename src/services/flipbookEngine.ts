@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import gsap from 'gsap'
-import type { PageData, Page3DConfig } from '@/types'
+import type { PageData, Page3DConfig, ViewMode } from '@/types'
+import { calculateFitDistance, calculatePageWidth } from './viewerLayout'
 
 /**
  * 3D 翻页引擎 v2
@@ -27,10 +28,16 @@ export class FlipBookEngine {
   private CURL_SEGS = 25
   private FLIP_DUR = 0.6
   private MAX_BOW = 55
+  private zoomScale = 1
+  private baseCameraDistance = 1200
 
   // 静态展示页（始终显示当前跨页）
   private leftPageMesh!: THREE.Mesh
   private rightPageMesh!: THREE.Mesh
+  private spineMesh!: THREE.Mesh
+  private leftGutterMesh!: THREE.Mesh
+  private rightGutterMesh!: THREE.Mesh
+  private paperEdgeGroup = new THREE.Group()
 
   // 翻页对象（仅动画期间存在）
   private flipGroup: THREE.Group | null = null
@@ -45,6 +52,8 @@ export class FlipBookEngine {
 
   // 状态
   private currentSpread = 0
+  private currentPageIndex = 0
+  private viewMode: Extract<ViewMode, 'double' | 'single'> = 'double'
   private isAnimating = false
 
   // 拖拽状态
@@ -81,6 +90,7 @@ export class FlipBookEngine {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
     this.renderer.setSize(container.clientWidth, container.clientHeight)
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
     container.appendChild(this.renderer.domElement)
@@ -135,40 +145,87 @@ export class FlipBookEngine {
     tableMesh.receiveShadow = true
     this.scene.add(tableMesh)
 
-    // 书脊
-    const spineMesh = new THREE.Mesh(
-      new THREE.BoxGeometry(8, PAGE_H + 16, 12),
-      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.95 })
+    // 书脊与中缝：放在页面前方，形成装订内凹感。
+    this.spineMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(3, PAGE_H),
+      new THREE.MeshBasicMaterial({ color: 0x151b26, transparent: true, opacity: 0.62 })
     )
-    spineMesh.position.set(0, 0, -6)
-    this.scene.add(spineMesh)
+    this.spineMesh.position.z = 1.2
 
-    // 页面堆叠厚度（左右两侧视觉装饰）
-    const stackMat = new THREE.MeshStandardMaterial({ color: 0xe2d9cc, roughness: 1 })
-    const stackGeo = new THREE.BoxGeometry(18, PAGE_H + 4, 8)
-    const left = new THREE.Mesh(stackGeo, stackMat)
-    left.position.set(-PAGE_W - 9, 0, -4)
-    const right = new THREE.Mesh(stackGeo, stackMat)
-    right.position.set(PAGE_W + 9, 0, -4)
-    this.scene.add(left, right)
+    this.leftGutterMesh = this.createGutterMesh('left')
+    this.rightGutterMesh = this.createGutterMesh('right')
+    this.scene.add(this.spineMesh, this.leftGutterMesh, this.rightGutterMesh, this.paperEdgeGroup)
+    this.rebuildPaperEdges()
+  }
+
+  private createGutterMesh(side: 'left' | 'right'): THREE.Mesh {
+    const canvas = document.createElement('canvas')
+    canvas.width = 64
+    canvas.height = 4
+    const ctx = canvas.getContext('2d')!
+    const gradient = ctx.createLinearGradient(0, 0, 64, 0)
+    if (side === 'left') {
+      gradient.addColorStop(0, 'rgba(15, 23, 42, 0)')
+      gradient.addColorStop(1, 'rgba(15, 23, 42, 0.5)')
+    } else {
+      gradient.addColorStop(0, 'rgba(15, 23, 42, 0.5)')
+      gradient.addColorStop(1, 'rgba(15, 23, 42, 0)')
+    }
+    ctx.fillStyle = gradient
+    ctx.fillRect(0, 0, 64, 4)
+    const texture = new THREE.CanvasTexture(canvas)
+    texture.colorSpace = THREE.SRGBColorSpace
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(40, this.PAGE_H),
+      new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false, toneMapped: false })
+    )
+    mesh.position.set(side === 'left' ? -20 : 20, 0, 1.1)
+    return mesh
+  }
+
+  private rebuildPaperEdges() {
+    this.paperEdgeGroup.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose()
+        ;(child.material as THREE.Material).dispose()
+      }
+    })
+    this.paperEdgeGroup.clear()
+
+    const outerX = this.viewMode === 'single' ? this.PAGE_W / 2 : this.PAGE_W
+    const colors = [0xf3f0e9, 0xd8d3ca, 0xeeeae2]
+    for (let layer = 0; layer < 3; layer++) {
+      const material = new THREE.MeshBasicMaterial({ color: colors[layer], toneMapped: false })
+      const geometry = new THREE.BoxGeometry(1.15, this.PAGE_H - layer * 1.5, 1.2)
+      const offset = layer * 0.8
+      const left = new THREE.Mesh(geometry, material)
+      left.position.set(-outerX - 0.6, 0, -offset)
+      const right = new THREE.Mesh(geometry.clone(), material.clone())
+      right.position.set(outerX + 0.6, 0, -offset)
+      this.paperEdgeGroup.add(left, right)
+    }
+  }
+
+  private updateBindingVisibility() {
+    const showBinding = this.viewMode === 'double'
+    this.spineMesh.visible = showBinding
+    this.leftGutterMesh.visible = showBinding
+    this.rightGutterMesh.visible = showBinding
+    this.rebuildPaperEdges()
   }
 
   private setupStaticPages() {
     const { PAGE_W, PAGE_H } = this
     const mat = (tex: THREE.Texture) =>
-      new THREE.MeshStandardMaterial({ map: tex, roughness: 0.72, metalness: 0.05 })
+      new THREE.MeshBasicMaterial({ map: tex, toneMapped: false })
 
     // 左页：中心在 (-W/2, 0)，从 -W 到 0
     this.leftPageMesh = new THREE.Mesh(new THREE.PlaneGeometry(PAGE_W, PAGE_H), mat(this.blankTex))
     this.leftPageMesh.position.set(-PAGE_W / 2, 0, 0)
-    this.leftPageMesh.receiveShadow = true
-    this.leftPageMesh.castShadow = true
 
     // 右页：中心在 (W/2, 0)，从 0 到 W
     this.rightPageMesh = new THREE.Mesh(new THREE.PlaneGeometry(PAGE_W, PAGE_H), mat(this.blankTex))
     this.rightPageMesh.position.set(PAGE_W / 2, 0, 0)
-    this.rightPageMesh.receiveShadow = true
-    this.rightPageMesh.castShadow = true
 
     this.scene.add(this.leftPageMesh, this.rightPageMesh)
   }
@@ -202,6 +259,7 @@ export class FlipBookEngine {
 
   private startDrag(clientX: number) {
     if (this.isAnimating || this.pageData.length === 0 || this.flipGroup) return
+    if (this.viewMode === 'single') return
 
     const rect = this.renderer.domElement.getBoundingClientRect()
     const x = clientX - rect.left
@@ -286,14 +344,12 @@ export class FlipBookEngine {
 
     const frontMesh = new THREE.Mesh(
       geo,
-      new THREE.MeshStandardMaterial({ map: frontTex, side: THREE.FrontSide, roughness: 0.72 })
+      new THREE.MeshBasicMaterial({ map: frontTex, side: THREE.FrontSide, toneMapped: false })
     )
     const backMesh = new THREE.Mesh(
       geo,
-      new THREE.MeshStandardMaterial({ map: backTex, side: THREE.BackSide, roughness: 0.72 })
+      new THREE.MeshBasicMaterial({ map: backTex, side: THREE.BackSide, toneMapped: false })
     )
-    frontMesh.castShadow = true
-    backMesh.castShadow = true
 
     const group = new THREE.Group()
     group.add(frontMesh, backMesh)
@@ -393,9 +449,10 @@ export class FlipBookEngine {
   }
 
   /** 翻页完成后更新状态 */
-  private finishFlip(direction: 'forward' | 'backward') {
+  private finishFlip(direction: 'forward' | 'backward', targetPageIndex?: number) {
     const next = direction === 'forward' ? this.currentSpread + 1 : this.currentSpread - 1
     this.currentSpread = next
+    this.currentPageIndex = next * 2
 
     // 更新双侧静态页为新跨页内容
     this.setPageTex(this.leftPageMesh, next * 2)
@@ -411,7 +468,7 @@ export class FlipBookEngine {
     void this.preloadSpread(next - 1)
 
     // 通知外部（同步 store）
-    this.onFlipComplete?.(next * 2 + 1)
+    this.onFlipComplete?.((targetPageIndex ?? this.currentPageIndex) + 1)
   }
 
   private cleanupFlipGroup() {
@@ -439,10 +496,12 @@ export class FlipBookEngine {
     this.texCache.clear()
     this.pageData = pageData
     this.currentSpread = 0
+    this.currentPageIndex = 0
+    this.updatePageDimensions(pageData[0])
 
     // 预加载前 4 页
     void this.preloadRange(0, Math.min(3, pageData.length - 1)).then(() => {
-      this.showSpread(0)
+      this.showCurrentLayout()
     })
     // 继续后台预加载后续页面
     void this.preloadRange(4, Math.min(7, pageData.length - 1))
@@ -454,7 +513,19 @@ export class FlipBookEngine {
   async flipTo(targetPageIndex: number): Promise<void> {
     if (this.pageData.length === 0) return
 
-    const targetSpread = Math.floor(targetPageIndex / 2)
+    const target = Math.max(0, Math.min(this.pageData.length - 1, targetPageIndex))
+    if (this.viewMode === 'single') {
+      if (target === this.currentPageIndex) return
+      if (Math.abs(target - this.currentPageIndex) > 1) {
+        this.currentPageIndex = target
+        await this.loadTex(target)
+        this.showSinglePage(target)
+        return
+      }
+      return this.programmaticSingleFlip(target)
+    }
+
+    const targetSpread = Math.floor(target / 2)
     if (targetSpread === this.currentSpread) return
 
     // 多跨页跳转：直接切换，不播动画
@@ -467,11 +538,30 @@ export class FlipBookEngine {
     }
 
     const direction = targetSpread > this.currentSpread ? 'forward' : 'backward'
-    return this.programmaticFlip(direction)
+    return this.programmaticFlip(direction, target)
+  }
+
+  setViewMode(mode: ViewMode, pageIndex: number): void {
+    if (mode === 'scroll') return
+    if (this.flipGroup) this.cleanupFlipGroup()
+    this.isAnimating = false
+    this.viewMode = mode
+    this.currentPageIndex = Math.max(0, Math.min(this.pageData.length - 1, pageIndex))
+    this.currentSpread = Math.floor(this.currentPageIndex / 2)
+    this.updateBindingVisibility()
+    if (mode === 'double') this.updatePageDimensions(this.pageData[0])
+    this.showCurrentLayout()
+    this.fitCamera()
+  }
+
+  isPageVisible(pageIndex: number): boolean {
+    return this.viewMode === 'single'
+      ? pageIndex === this.currentPageIndex
+      : Math.floor(pageIndex / 2) === this.currentSpread
   }
 
   /** 程序触发翻页（按钮 / 键盘） */
-  private async programmaticFlip(direction: 'forward' | 'backward'): Promise<void> {
+  private async programmaticFlip(direction: 'forward' | 'backward', targetPageIndex: number): Promise<void> {
     if (this.isAnimating || this.flipGroup) return
 
     const total = Math.ceil(this.pageData.length / 2)
@@ -499,7 +589,55 @@ export class FlipBookEngine {
           this.applyBow(t, direction)
         },
         onComplete: () => {
-          this.finishFlip(direction)
+          this.finishFlip(direction, targetPageIndex)
+          resolve()
+        },
+      })
+    })
+  }
+
+  private async programmaticSingleFlip(targetIndex: number): Promise<void> {
+    if (this.isAnimating || this.flipGroup) return
+    this.isAnimating = true
+    await this.loadTex(targetIndex)
+
+    const direction: 'forward' | 'backward' = targetIndex > this.currentPageIndex ? 'forward' : 'backward'
+    const geo = new THREE.PlaneGeometry(this.PAGE_W, this.PAGE_H, this.CURL_SEGS, 1)
+    geo.translate(direction === 'forward' ? this.PAGE_W / 2 : -this.PAGE_W / 2, 0, 0)
+    const pos = geo.attributes.position as THREE.BufferAttribute
+    this.flipOrigX = new Float32Array(pos.count)
+    for (let i = 0; i < pos.count; i++) this.flipOrigX[i] = pos.getX(i)
+    this.flipGeo = geo
+
+    const currentTex = this.texCache.get(this.currentPageIndex) ?? this.blankTex
+    const nextTex = this.makeBackTex(this.texCache.get(targetIndex) ?? this.blankTex)
+    const front = new THREE.Mesh(
+      geo,
+      new THREE.MeshBasicMaterial({ map: currentTex, side: THREE.FrontSide, toneMapped: false })
+    )
+    const back = new THREE.Mesh(
+      geo,
+      new THREE.MeshBasicMaterial({ map: nextTex, side: THREE.BackSide, toneMapped: false })
+    )
+    const group = new THREE.Group()
+    group.add(front, back)
+    group.position.set(direction === 'forward' ? -this.PAGE_W / 2 : this.PAGE_W / 2, 0, 2)
+    this.scene.add(group)
+    this.flipGroup = group
+    this.setPageTex(this.leftPageMesh, targetIndex)
+
+    return new Promise<void>((resolve) => {
+      gsap.to(group.rotation, {
+        y: direction === 'forward' ? -Math.PI : Math.PI,
+        duration: this.FLIP_DUR,
+        ease: 'power2.inOut',
+        onUpdate: () => this.applyBow(Math.abs(group.rotation.y) / Math.PI, direction),
+        onComplete: () => {
+          this.currentPageIndex = targetIndex
+          this.cleanupFlipGroup()
+          this.showSinglePage(targetIndex)
+          this.isAnimating = false
+          this.onFlipComplete?.(targetIndex + 1)
           resolve()
         },
       })
@@ -507,12 +645,13 @@ export class FlipBookEngine {
   }
 
   zoom(scale: number): void {
-    const z = 1200 / Math.max(0.25, Math.min(4, scale))
+    this.zoomScale = Math.max(0.25, Math.min(4, scale))
+    const z = this.baseCameraDistance / this.zoomScale
     gsap.to(this.camera.position, { z, duration: 0.3, ease: 'power2.out' })
   }
 
   getCurrentPage(): number {
-    return this.currentSpread * 2 + 1
+    return this.viewMode === 'single' ? this.currentPageIndex + 1 : this.currentSpread * 2 + 1
   }
 
   getTotalPages(): number {
@@ -526,10 +665,32 @@ export class FlipBookEngine {
   // ─── 工具方法 ────────────────────────────────────────────────────────────────
 
   private showSpread(spreadIndex: number) {
+    this.currentSpread = spreadIndex
+    this.currentPageIndex = spreadIndex * 2
+    this.leftPageMesh.position.x = -this.PAGE_W / 2
+    this.rightPageMesh.position.x = this.PAGE_W / 2
     this.setPageTex(this.leftPageMesh, spreadIndex * 2)
     this.setPageTex(this.rightPageMesh, spreadIndex * 2 + 1)
     this.leftPageMesh.visible = true
     this.rightPageMesh.visible = true
+  }
+
+  private showSinglePage(pageIndex: number) {
+    this.currentPageIndex = pageIndex
+    this.updatePageDimensions(this.pageData[pageIndex])
+    this.setPageTex(this.leftPageMesh, pageIndex)
+    this.leftPageMesh.position.x = 0
+    this.leftPageMesh.visible = true
+    this.rightPageMesh.visible = false
+  }
+
+  private showCurrentLayout() {
+    if (this.pageData.length === 0) return
+    if (this.viewMode === 'single') {
+      void this.loadTex(this.currentPageIndex).then(() => this.showSinglePage(this.currentPageIndex))
+    } else {
+      void this.preloadSpread(this.currentSpread).then(() => this.showSpread(this.currentSpread))
+    }
   }
 
   private setPageTex(mesh: THREE.Mesh, pageIndex: number) {
@@ -537,7 +698,7 @@ export class FlipBookEngine {
       pageIndex >= 0 && pageIndex < this.pageData.length
         ? (this.texCache.get(pageIndex) ?? this.blankTex)
         : this.blankTex
-    const mat = mesh.material as THREE.MeshStandardMaterial
+    const mat = mesh.material as THREE.MeshBasicMaterial
     mat.map = tex
     mat.needsUpdate = true
   }
@@ -605,14 +766,34 @@ export class FlipBookEngine {
   }
 
   private fitCamera() {
-    const { PAGE_W, PAGE_H } = this
-    const aspect = this.container.clientWidth / this.container.clientHeight
-    const fovY = (45 * Math.PI) / 180
-    const fovX = 2 * Math.atan(Math.tan(fovY / 2) * aspect)
-    const dW = (PAGE_W + 120) / Math.tan(fovX / 2)
-    const dH = (PAGE_H / 2 + 80) / Math.tan(fovY / 2)
-    this.camera.position.set(0, 0, Math.max(dW, dH))
+    const width = Math.max(1, this.container.clientWidth)
+    const height = Math.max(1, this.container.clientHeight)
+    this.camera.aspect = width / height
+    this.baseCameraDistance = calculateFitDistance(
+      width,
+      height,
+      this.viewMode === 'single' ? this.PAGE_W / 2 : this.PAGE_W,
+      this.PAGE_H,
+      this.camera.fov
+    )
+    this.camera.position.set(0, 0, this.baseCameraDistance / this.zoomScale)
     this.camera.updateProjectionMatrix()
+  }
+
+  private updatePageDimensions(page?: PageData) {
+    if (!page) return
+    const nextWidth = calculatePageWidth(page.width, page.height, this.PAGE_H)
+    if (!Number.isFinite(nextWidth) || Math.abs(nextWidth - this.PAGE_W) < 0.1) return
+
+    this.PAGE_W = nextWidth
+    this.leftPageMesh.geometry.dispose()
+    this.rightPageMesh.geometry.dispose()
+    this.leftPageMesh.geometry = new THREE.PlaneGeometry(this.PAGE_W, this.PAGE_H)
+    this.rightPageMesh.geometry = new THREE.PlaneGeometry(this.PAGE_W, this.PAGE_H)
+    this.leftPageMesh.position.x = this.viewMode === 'single' ? 0 : -this.PAGE_W / 2
+    this.rightPageMesh.position.x = this.PAGE_W / 2
+    this.rebuildPaperEdges()
+    this.fitCamera()
   }
 
   private animate = () => {

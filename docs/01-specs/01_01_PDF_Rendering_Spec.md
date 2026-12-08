@@ -51,7 +51,7 @@ class PDFProcessingService {
 ```typescript
 // 当前：使用 CDN worker
 pdfjsLib.GlobalWorkerOptions.workerSrc = 
-  `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${version}/pdf.worker.min.js`
+  Worker 通过 `pdfjs-dist/build/pdf.worker.min.mjs?url` 交由 Vite 打包并随站点本地发布。
 
 // 生产环境建议：本地 worker 文件
 // pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js'

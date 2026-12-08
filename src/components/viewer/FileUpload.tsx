@@ -1,22 +1,24 @@
 import { useCallback, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
+import { validatePDFFile } from '@/config/pdfLimits'
 
 interface FileUploadProps {
   onFileSelected: (file: File) => void
   onLoadDemo: () => void
+  onValidationError: (message: string) => void
 }
 
-export function FileUpload({ onFileSelected, onLoadDemo }: FileUploadProps) {
+export function FileUpload({ onFileSelected, onLoadDemo, onValidationError }: FileUploadProps) {
   const inputRef = useRef<HTMLInputElement>(null)
   const [isDragging, setIsDragging] = useState(false)
 
   const handleFile = useCallback(
     (file: File) => {
-      if (file.type === 'application/pdf' || file.name.endsWith('.pdf')) {
-        onFileSelected(file)
-      }
+      const validationError = validatePDFFile(file)
+      if (validationError) return onValidationError(validationError)
+      onFileSelected(file)
     },
-    [onFileSelected]
+    [onFileSelected, onValidationError]
   )
 
   const onDragOver = (e: React.DragEvent) => {
@@ -101,7 +103,7 @@ export function FileUpload({ onFileSelected, onLoadDemo }: FileUploadProps) {
           <div className="flex items-center gap-3 text-xs text-white/20">
             <span>支持格式：PDF</span>
             <span>·</span>
-            <span>无大小限制</span>
+            <span>最大 50 MB / 200 页</span>
           </div>
         </div>
 

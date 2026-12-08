@@ -38,7 +38,6 @@ function ToastItem({
       onCloseRef.current()
     }, toast.duration || 3000)
     return () => clearTimeout(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [toast.duration, toast.id])
 
   return (

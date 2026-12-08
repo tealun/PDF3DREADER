@@ -44,7 +44,7 @@ npm run preview
 ## 开发状态
 
 - [x] 阶段零：项目骨架（React + Vite + Three.js + PDF.js）
-- [ ] 阶段一：核心 3D 阅览器 MVP（3D 翻页 + PDF 渲染 + 基础导航）
+- [x] 阶段一：核心 3D 阅览器 MVP（3D 翻页 + PDF 渲染 + 基础导航）
 - [ ] 阶段二：增强功能（全文搜索 + 标注 + 主题 + 导出）
 - [ ] 阶段三：AI 智能功能（语义搜索 + 摘要 + 问答 + TTS）
 - [ ] 阶段四：优化与发布（性能 + PWA + 部署）
@@ -58,3 +58,5 @@ cp .env.example .env.local
 ```
 
 详见 [搭建指南](docs/00-core/00_04_Setup_Guide.md)。
+
+上传边界：单个 PDF 最大 50 MB、最多 200 页，并受累计渲染资源上限保护。
